@@ -218,7 +218,7 @@ public:
         }
     }
 
-    bool open(std::string const& in_uri)
+    bool open(std::string const& in_uri, std::string const& in_videoId, std::string const& in_audioId)
     {
         uri = in_uri;
         MXL_DEBUG("Opening URI: {}", uri);
@@ -370,9 +370,12 @@ public:
 
             gst_object_unref(pad);
 
+            // make sure the videoFlowId is set
+            videoFlowId = in_videoId.empty() ? uuids::to_string(uuids::uuid_system_generator{}()) : in_videoId;
+
             std::string flowDef;
             videoGrainRate = mxlRational{fps_n, fps_d};
-            videoFlowId = createVideoFlowJson(uri, width, height, videoGrainRate, true, colorimetry, flowDef);
+            createVideoFlowJson(videoFlowId, uri, width, height, videoGrainRate, true, colorimetry, flowDef);
 
             mxlFlowConfigInfo configInfo;
             bool flowCreated = false;
@@ -388,7 +391,7 @@ public:
                 MXL_WARN("Reusing existing video flow.");
             }
 
-            MXL_INFO("Video flow : {}", uuids::to_string(videoFlowId));
+            MXL_INFO("Video flow : {}", videoFlowId);
         }
 
         if (appSinkAudio != nullptr)
@@ -454,10 +457,12 @@ public:
 
             gst_object_unref(pad);
 
+            audioFlowId = in_audioId.empty() ? uuids::to_string(uuids::uuid_system_generator{}()) : in_audioId;
+
             std::string flowDef;
             audioGrainRate = mxlRational{rate, 1};
             audioChannels = channels;
-            audioFlowId = createAudioFlowJson(uri, audioGrainRate, channels, depth, format, flowDef);
+            createAudioFlowJson(audioFlowId, uri, audioGrainRate, channels, depth, format, flowDef);
 
             // The pipeline is PAUSED and the appSinkAudio should have received its preroll buffer.
             // We can try to pull this preroll sample to inspect the first decoded audio buffer
@@ -492,7 +497,7 @@ public:
                 MXL_WARN("Reusing existing audio flow.");
             }
 
-            MXL_INFO("Audio flow : {}", uuids::to_string(audioFlowId));
+            MXL_INFO("Audio flow : {}", audioFlowId);
         }
 
         return true;
@@ -530,15 +535,14 @@ public:
     }
 
 private:
-    static uuids::uuid createVideoFlowJson(std::string const& in_uri, int in_width, int in_height, mxlRational in_rate, bool in_progressive,
-        std::string const& in_colorspace, std::string& out_flowDef)
+    static void createVideoFlowJson(std::string const& in_id, std::string const& in_uri, int in_width, int in_height, mxlRational in_rate,
+        bool in_progressive, std::string const& in_colorspace, std::string& out_flowDef)
     {
         auto root = picojson::object{};
         auto label = std::string{"Video flow for "} + in_uri;
         root["description"] = picojson::value(label);
 
-        auto id = uuids::uuid_system_generator{}();
-        root["id"] = picojson::value(uuids::to_string(id));
+        root["id"] = picojson::value(in_id);
         root["tags"] = picojson::value(picojson::object());
         root["format"] = picojson::value("urn:x-nmos:format:video");
         root["label"] = picojson::value(label);
@@ -579,18 +583,16 @@ private:
         root["components"] = picojson::value(components);
 
         out_flowDef = picojson::value(root).serialize(true);
-        return id;
     }
 
-    static uuids::uuid createAudioFlowJson(std::string const& in_uri, mxlRational in_rate, int ch_count, int depth, std::string const& format,
-        std::string& out_flowDef)
+    static void createAudioFlowJson(std::string const& in_id, std::string const& in_uri, mxlRational in_rate, int ch_count, int depth,
+        std::string const& format, std::string& out_flowDef)
     {
         auto root = picojson::object{};
         auto label = std::string{"Audio flow for "} + in_uri;
         root["description"] = picojson::value(label);
 
-        auto id = uuids::uuid_system_generator{}();
-        root["id"] = picojson::value(uuids::to_string(id));
+        root["id"] = picojson::value(in_id);
         root["tags"] = picojson::value(picojson::object());
         root["format"] = picojson::value("urn:x-nmos:format:audio");
         root["label"] = picojson::value(label);
@@ -611,7 +613,6 @@ private:
         root["bit_depth"] = picojson::value(static_cast<double>(depth));
 
         out_flowDef = picojson::value(root).serialize(true);
-        return id;
     }
 
     static std::string getFlowOptions(std::uint32_t maxCommitBatchSizeHint, std::uint32_t maxSyncBatchSizeHint)
@@ -926,9 +927,9 @@ private:
     // The URI GST PlayBin will use to play the video
     std::string uri;
     // The MXL video flow id
-    uuids::uuid videoFlowId;
+    std::string videoFlowId;
     // The MXL audio flow id
-    uuids::uuid audioFlowId;
+    std::string audioFlowId;
     // Unique pointer to video processing thread
     std::unique_ptr<std::thread> videoThreadPtr;
     // Unique pointer to audio processing thread
@@ -976,7 +977,7 @@ int main(int argc, char* argv[])
     //
     // Command line argument parsing
     //
-    std::string inputFile, domain;
+    std::string inputFile, domain, audioId, videoId;
 
     CLI::App cli{"mxl-gst-looping-filesrc"};
     auto domainOpt = cli.add_option("-d,--domain", domain, "The MXL domain directory")->required();
@@ -985,6 +986,12 @@ int main(int argc, char* argv[])
     auto inputOpt = cli.add_option("-i,--input", inputFile, "MPEGTS media file location")->required();
     inputOpt->required(true);
     inputOpt->check(CLI::ExistingFile);
+
+    auto videoIdOpt = cli.add_option("--video-id", videoId, "The MXL video flow id");
+    videoIdOpt->required(false);
+
+    auto audioIdOpt = cli.add_option("--audio-id", audioId, "The MXL audio flow id");
+    audioIdOpt->required(false);
 
     CLI11_PARSE(cli, argc, argv);
 
@@ -1001,7 +1008,7 @@ int main(int argc, char* argv[])
     // Create the Player and open the input uri
     //
     auto player = std::make_unique<LoopingFilePlayer>(domain);
-    if (!player->open(inputFile))
+    if (!player->open(inputFile, videoId, audioId))
     {
         MXL_ERROR("Failed to open input file: {}", inputFile);
         return -1;
